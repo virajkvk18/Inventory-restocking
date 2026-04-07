@@ -1,0 +1,253 @@
+name: inventory-restocking
+version: "1.0.0"
+description: >
+  OpenEnv environment that simulates a real-world multi-product inventory
+  management system. An AI agent decides when and how much stock to reorder
+  in order to maximise customer service level while minimising total costs
+  (holding, ordering, and stockout penalties).
+
+author: "OpenEnv Inventory Team"
+license: MIT
+
+# ── Environment metadata ──────────────────────────────────────────────────────
+
+tags:
+  - inventory
+  - supply-chain
+  - operations-research
+  - time-series
+  - multi-objective
+
+real_world_domain: Supply Chain & Operations Management
+difficulty_range: easy → hard
+
+# ── API spec ──────────────────────────────────────────────────────────────────
+
+api:
+  base_path: /
+  endpoints:
+    reset:
+      method: POST
+      path: /reset
+      description: Start a new episode. Returns initial InventoryObservation with session_id.
+    step:
+      method: POST
+      path: /step/{session_id}
+      description: Advance one day. Submit restock orders, receive new observation + reward.
+    state:
+      method: GET
+      path: /state/{session_id}
+      description: Get current observation without advancing time.
+    tasks:
+      method: GET
+      path: /tasks
+      description: List all tasks with descriptions and scoring rubrics.
+    grade:
+      method: POST
+      path: /grade
+      description: Grade agent response on a specific task.
+
+# ── Observation space ─────────────────────────────────────────────────────────
+
+observation_space:
+  type: dict
+  fields:
+    session_id:
+      type: string
+      description: Unique identifier for this episode session
+    day:
+      type: integer
+      range: [0, episode_length]
+      description: Current simulation day (0-indexed)
+    episode_length:
+      type: integer
+      description: Total days in this episode
+    products:
+      type: list[Product]
+      description: Current state of each product (5 SKUs)
+      fields:
+        sku: string                        # e.g. PROD-001
+        name: string
+        category: string
+        current_stock: float               # units in warehouse
+        reorder_point: float               # trigger threshold
+        max_capacity: float
+        unit_cost: float                   # purchase price per unit
+        selling_price: float
+        holding_cost_per_unit_per_day: float
+        stockout_penalty_per_unit_per_day: float
+        fixed_ordering_cost: float         # per-order fixed cost
+        lead_time_days: integer            # days until delivery
+        is_low_stock: boolean              # current_stock < reorder_point
+    demand_history:
+      type: dict[string, list[float]]
+      description: Last 30 days of realised demand per SKU
+    pending_deliveries:
+      type: list[PendingDelivery]
+      description: Orders placed but not yet received
+      fields:
+        sku: string
+        quantity: float
+        ordered_on_day: integer
+        arrival_day: integer
+    cumulative_metrics:
+      type: dict
+      fields:
+        total_demand: float
+        total_fulfilled: float
+        total_stockout: float
+        total_holding_cost: float
+        total_ordering_cost: float
+        total_stockout_cost: float
+        total_revenue: float
+        total_orders_placed: integer
+        avg_service_level: float           # fulfilled / demand
+        cumulative_reward: float
+    daily_history:
+      type: list[DailyMetrics]
+      description: Per-day breakdown of costs and service level
+
+# ── Action space ──────────────────────────────────────────────────────────────
+
+action_space:
+  type: dict
+  description: >
+    Submit a list of restock orders. Each order specifies a SKU and quantity.
+    Omit a SKU to place no order for that day.
+  schema:
+    orders:
+      type: list[RestockOrder]
+      fields:
+        sku: string         # must be a valid SKU from the observation
+        quantity: float     # units to order (>= 0)
+    reasoning:
+      type: string
+      optional: true
+      description: Natural-language explanation of the decision (used by LLM grader)
+
+# ── Tasks ─────────────────────────────────────────────────────────────────────
+
+tasks:
+  - id: identify_low_stock
+    name: "Identify Low-Stock Items"
+    difficulty: easy
+    score_range: [0.0, 1.0]
+    method: programmatic (F1 score)
+    description: >
+      Given the current inventory observation, return the list of SKUs
+      with current_stock < reorder_point.
+    expected_response:
+      low_stock_skus: ["PROD-001", "PROD-003"]
+
+  - id: predict_demand
+    name: "Predict Next-7-Day Demand"
+    difficulty: medium
+    score_range: [0.0, 1.0]
+    method: programmatic (MAPE-based)
+    description: >
+      Using 30 days of demand history, forecast the next 7 days of demand
+      for each product.
+    expected_response:
+      predictions:
+        PROD-001: [44.5, 49.2, 48.8, 45.0, 54.0, 24.0, 5.0]
+        PROD-002: [18.0, 18.5, 20.0, 19.5, 24.0, 30.0, 26.0]
+        PROD-003: [79.0, 81.0, 89.0, 80.0, 104.0, 120.0, 56.0]
+        PROD-004: [7.0, 8.0, 8.5, 8.0, 9.0, 10.5, 9.5]
+        PROD-005: [27.0, 30.0, 30.0, 29.0, 33.0, 36.0, 33.0]
+
+  - id: optimize_reorder
+    name: "Optimise Reorder Strategy (Full Episode)"
+    difficulty: hard
+    score_range: [0.0, 1.0]
+    method: multi-objective (service level + cost efficiency + stock balance)
+    optional_llm_grading: true
+    description: >
+      Run a full 90-day episode by calling /step on each day.
+      Decide reorder quantities to maximise service level and minimise cost.
+
+# ── Reward function ───────────────────────────────────────────────────────────
+
+reward:
+  range: [-1.0, 1.0]
+  components:
+    service_component:
+      weight: 0.60
+      formula: "fulfilled_demand / total_demand"
+    balance_component:
+      weight: 0.20
+      formula: "fraction of products in healthy stock zone"
+    cost_component:
+      weight: 0.20
+      formula: "-min(total_daily_cost / budget, 1.0)"
+  notes: >
+    Partial progress signals ensure the agent receives positive reward even
+    with imperfect decisions. No binary win/lose.
+
+# ── Demand scenarios ──────────────────────────────────────────────────────────
+
+scenarios:
+  normal:
+    description: Steady demand with weekly seasonality and random noise
+  seasonal:
+    description: Strong yearly sine-wave seasonality on top of weekly pattern
+  volatile:
+    description: Triple noise standard deviation — stress-tests robustness
+  trend_up:
+    description: Accelerating upward demand trend per product
+
+# ── Products ──────────────────────────────────────────────────────────────────
+
+products:
+  - sku: PROD-001
+    name: "Office Supplies Bundle"
+    category: stationery
+    lead_time_days: 2
+    base_demand_per_day: 45
+
+  - sku: PROD-002
+    name: "Winter Apparel Set"
+    category: clothing
+    lead_time_days: 5
+    base_demand_per_day: 20
+
+  - sku: PROD-003
+    name: "Fresh Produce Box"
+    category: perishable
+    lead_time_days: 1
+    base_demand_per_day: 80
+
+  - sku: PROD-004
+    name: "Wireless Headphones"
+    category: electronics
+    lead_time_days: 7
+    base_demand_per_day: 8
+
+  - sku: PROD-005
+    name: "Premium Coffee Beans (1 kg)"
+    category: grocery
+    lead_time_days: 3
+    base_demand_per_day: 30
+
+# ── Evaluation ────────────────────────────────────────────────────────────────
+
+evaluation:
+  phase_1_automated:
+    checks:
+      - HF Space deploys and /health returns 200
+      - OpenEnv spec compliance (all endpoints present)
+      - Dockerfile builds successfully
+      - Baseline script runs and reproduces scores within ±0.05
+      - All 3 tasks return scores in [0.0, 1.0]
+
+  phase_2_agentic:
+    baseline_agent: EOQ + Moving-Average (baseline/baseline_agent.py)
+    standard_agent: "Nemotron 3 Super or equivalent"
+    seed: 42
+    episodes: 5
+    variance_check: std_dev < 0.10 across episodes
+
+  phase_3_human:
+    criteria:
+      - Real-world utility and domain fidelity
+      - Creative reward shaping
+      - Exploit resistance (graders cannot be gamed trivially)
